@@ -5,6 +5,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 import os
+import io
 from pathlib import Path
 
 # Load .env
@@ -16,7 +17,7 @@ if env_path.exists():
             key, val = line.split("=", 1)
             os.environ.setdefault(key.strip(), val.strip())
 
-from fastapi import FastAPI
+from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -47,6 +48,7 @@ class ChatReq(BaseModel):
     message: str
     slide_index: int = 0
     slides: list[dict] = []
+    history: list[dict] = []
 
 
 # ─── API routes ───────────────────────────────────────────────────────────────
@@ -58,7 +60,6 @@ async def generate_structure(req: StructureReq):
     structure = chat_json(messages)
 
     if not structure:
-        # Fallback structure
         return {"slides": [
             {"title": "Титульный слайд", "layout": "title"},
             {"title": "Повестка", "layout": "agenda"},
@@ -81,17 +82,85 @@ async def chat_message(req: ChatReq):
     """Handle chat messages for slide editing."""
     current_slide = req.slides[req.slide_index] if req.slides and req.slide_index < len(req.slides) else {}
 
-    if current_slide and req.message:
+    # Detect slide-edit intent
+    edit_keywords = ["измени", "обнови", "добавь", "убери", "удали", "замени", "перепиши", "сделай", "поменяй", "исправь"]
+    is_edit = current_slide and any(kw in req.message.lower() for kw in edit_keywords)
+
+    if is_edit:
         messages = edit_slide_prompt(current_slide, req.message)
         updated = chat_json(messages)
         if updated and isinstance(updated, dict):
             return {"text": f"Слайд «{updated.get('title', '')}» обновлён.", "updated_slide": updated}
 
-    response = chat([
-        {"role": "system", "content": "Ты SLIDEX AI — помощник по созданию презентаций. Отвечай кратко на русском."},
-        {"role": "user", "content": req.message},
-    ])
+    # General conversation with full history
+    sys_msg = {
+        "role": "system",
+        "content": (
+            "Ты SLIDEX AI — профессиональный помощник по созданию презентаций. "
+            "Ты помогаешь пользователям создавать и редактировать слайды для корпоративных и государственных нужд. "
+            "Отвечай кратко и по делу на русском языке."
+        )
+    }
+    messages = [sys_msg]
+    for h in req.history:
+        if h.get("role") in ("user", "assistant") and h.get("content"):
+            messages.append({"role": h["role"], "content": h["content"]})
+    messages.append({"role": "user", "content": req.message})
+
+    response = chat(messages)
     return {"text": response}
+
+
+@app.post("/api/upload")
+async def upload_file(file: UploadFile = File(...)):
+    """Extract text from uploaded document (PDF, PPTX, DOCX, TXT)."""
+    content = await file.read()
+    filename = file.filename or ""
+    ext = Path(filename).suffix.lower()
+    text = ""
+
+    try:
+        if ext == ".txt":
+            text = content.decode("utf-8", errors="ignore")
+
+        elif ext == ".pdf":
+            try:
+                import pdfplumber
+                with pdfplumber.open(io.BytesIO(content)) as pdf:
+                    text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+            except ImportError:
+                return {"error": "pdfplumber не установлен. Установите: pip install pdfplumber", "text": ""}
+
+        elif ext in (".pptx", ".ppt"):
+            try:
+                from pptx import Presentation
+                prs = Presentation(io.BytesIO(content))
+                parts = []
+                for slide in prs.slides:
+                    for shape in slide.shapes:
+                        if hasattr(shape, "text") and shape.text.strip():
+                            parts.append(shape.text.strip())
+                text = "\n".join(parts)
+            except ImportError:
+                return {"error": "python-pptx не установлен. Установите: pip install python-pptx", "text": ""}
+
+        elif ext in (".docx", ".doc"):
+            try:
+                import docx
+                doc = docx.Document(io.BytesIO(content))
+                text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+            except ImportError:
+                return {"error": "python-docx не установлен. Установите: pip install python-docx", "text": ""}
+
+        else:
+            return {"error": f"Формат {ext} не поддерживается", "text": ""}
+
+    except Exception as e:
+        return {"error": str(e), "text": ""}
+
+    # Truncate to avoid token overflow (~12k chars ≈ ~3k tokens)
+    text = text[:12000]
+    return {"text": text, "filename": filename}
 
 
 # ─── Serve React frontend ─────────────────────────────────────────────────────

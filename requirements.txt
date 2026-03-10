@@ -9,3 +9,9 @@ uvicorn[standard]>=0.32
 # Optional — PDF rendering
 playwright>=1.40
 # After install: playwright install chromium
+
+# File parsing (for /api/upload)
+pdfplumber>=0.10
+python-pptx>=0.6
+python-docx>=1.1
+python-multipart>=0.0.9
